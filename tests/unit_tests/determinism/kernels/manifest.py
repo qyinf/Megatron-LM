@@ -227,6 +227,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     # ---------------------------------------------------------------- Megatron Triton fusions
     KernelEntry(
+        name="triton_weighted_swiglu",
+        sources=("megatron/core/fusions/triton_weighted_swiglu.py",),
+        tests=(K + "test_fused_triton_kernels.py",),
+        kind="triton",
+        notes="Replay the activation and both gradients across token-count tiles.",
+    ),
+    KernelEntry(
         name="fused_pad_routing_map",
         sources=("megatron/core/fusions/fused_pad_routing_map.py",),
         tests=(K + "test_fused_triton_kernels.py",),

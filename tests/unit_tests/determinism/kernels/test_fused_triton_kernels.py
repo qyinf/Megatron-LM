@@ -65,6 +65,26 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize("rows,width", [(127, 320), (255, 640), (1025, 320), (4097, 640)])
+def test_weighted_swiglu_replays_and_matches_eager(rows, width):
+    from megatron.core.fusions.triton_weighted_swiglu import try_triton_weighted_swiglu
+
+    seeded()
+    inputs = torch.randn(rows, 2 * width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    weights = torch.rand(rows, 1, device="cuda", dtype=torch.float32, requires_grad=True)
+    assert_replays_bit_exact(try_triton_weighted_swiglu, (inputs, weights), replays=3)
+
+    gate, up = inputs.chunk(2, dim=-1)
+    eager = (torch.nn.functional.silu(gate) * up * weights).to(inputs.dtype)
+    fused = try_triton_weighted_swiglu(inputs, weights)
+    upstream = torch.randn(width, rows, device="cuda", dtype=inputs.dtype).T
+    torch.testing.assert_close(eager, fused)
+    eager_grad = torch.autograd.grad(eager, (inputs, weights), upstream)
+    fused_grad = torch.autograd.grad(fused, (inputs, weights), upstream)
+    torch.testing.assert_close(fused_grad[0], eager_grad[0])
+    torch.testing.assert_close(fused_grad[1], eager_grad[1], atol=1e-5, rtol=5e-5)
+
+
 def test_teacher_lse_reports_unsupported_cpu_inputs():
     """The public entry point keeps RuntimeError and reports the unsupported reason."""
     with pytest.raises(RuntimeError, match="teacher LSE is unavailable:.*(Triton|CUDA)"):

@@ -1074,6 +1074,26 @@ class TEGroupedMLP(MegatronModule):
                 and self.config.moe_mlp_glu_interleave_size is not None
             )
 
+            if (
+                self.config.moe_triton_weighted_swiglu
+                and self.activation_func == F.silu
+                and self.config.gated_linear_unit
+                and not with_glu_interleaving
+                and bias_parallel is None
+                and self.config.activation_func_clamp_value is None
+                and self.config.activation_func_tanh_clamp_scale is None
+                and self.config.activation_func_tanh_clamp_scale_linear is None
+                and self.config.glu_linear_offset == 0.0
+                and not self.config.use_te_activation_func
+                and not self.config.moe_paged_stash
+                and not self.config.activation_func_fp8_input_store
+            ):
+                from megatron.core.fusions.triton_weighted_swiglu import try_triton_weighted_swiglu
+
+                fused = try_triton_weighted_swiglu(intermediate_parallel, permuted_probs)
+                if fused is not None:
+                    return fused
+
             if self.config.use_te_activation_func:
                 if bias_parallel is not None:
                     intermediate_parallel = intermediate_parallel + bias_parallel

@@ -1240,6 +1240,9 @@ class TransformerConfig(ModelParallelConfig):
     The local backend still uses SequentialMLP regardless of this setting.
     """
 
+    moe_triton_weighted_swiglu: bool = False
+    """Use the Triton weighted SwiGLU in grouped MoE for supported BF16 inputs."""
+
     moe_use_grouped_tensor: bool = False
     """Use Transformer Engine's native GroupedTensor path for grouped MoE GEMMs.
 
