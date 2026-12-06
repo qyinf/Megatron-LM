@@ -1381,24 +1381,32 @@ class TestMoEModules:
 
     @pytest.mark.skipif(not HAVE_TE, reason="TE grouped MLP needs Transformer Engine")
     @pytest.mark.parametrize(
-        "use_grouped_tensor",
+        "use_grouped_tensor,triton_weighted_swiglu",
         [
-            False,
+            pytest.param(False, False, id="multi-stream"),
             pytest.param(
                 True,
+                False,
                 marks=pytest.mark.skipif(
                     not te_ext._TE_GROUPED_LINEAR_SUPPORTS_GROUPED_TENSOR,
                     reason="Installed TE GroupedLinear does not expose use_grouped_tensor",
                 ),
+                id="device-initiated",
             ),
+            pytest.param(False, True, id="triton-weighted-swiglu"),
         ],
-        ids=["multi-stream", "device-initiated"],
     )
-    def test_te_grouped_mlp_replays_on_uneven_experts(self, use_grouped_tensor):
+    def test_te_grouped_mlp_replays_on_uneven_experts(self, use_grouped_tensor, triton_weighted_swiglu):
+        if triton_weighted_swiglu:
+            pytest.importorskip("triton")
         self._init()
         seeded()
         config = _moe_config(
-            hidden_size=2048, ffn_hidden_size=4096, moe_use_grouped_tensor=use_grouped_tensor
+            hidden_size=2048,
+            ffn_hidden_size=4096,
+            moe_use_grouped_tensor=use_grouped_tensor,
+            moe_ffn_hidden_size=320 if triton_weighted_swiglu else None,
+            moe_triton_weighted_swiglu=triton_weighted_swiglu,
         )
         spec = get_gpt_layer_with_transformer_engine_spec(num_experts=8, moe_grouped_gemm=True)
         experts = get_submodules(spec.submodules.mlp).experts(
