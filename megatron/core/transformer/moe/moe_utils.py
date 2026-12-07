@@ -685,6 +685,11 @@ def sort_chunks_by_idxs(
     Returns:
         Tuple[torch.Tensor, Optional[torch.Tensor]]: The sorted output tensor and permuted probs.
     """
+    # Token dispatch can give a rank no rows. There is nothing to reorder,
+    # and some TE versions cannot launch the empty sort.
+    if fused and input.size(0) == 0:
+        return input, probs
+
     if fused and probs is None:
         if not HAVE_TE or fused_sort_chunks_by_index is None:
             raise ValueError(

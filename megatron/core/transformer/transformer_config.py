@@ -1333,6 +1333,10 @@ class TransformerConfig(ModelParallelConfig):
     moe_permute_fusion: bool = False
     """Fuse token rearrangement ops during token dispatching."""
 
+    moe_a2a_chunk_sort_fusion: bool = False
+    """Fuse the two expert chunk reorders in the All-to-All dispatcher. The router,
+    first permutation and final weighted token combine retain their existing paths."""
+
     moe_router_fusion: bool = False
     """Enable fusion for MoE TopK routing and aux-loss computation. This is only
     supported in TransformerEngine 2.7.0 and above.
@@ -5083,6 +5087,17 @@ class TransformerConfig(ModelParallelConfig):
                     f"Token dispatcher type: {self.moe_token_dispatcher_type} does not support "
                     f"variable sequence length, please use alltoall dispatcher instead."
                 )
+
+        if self.moe_a2a_chunk_sort_fusion:
+            if self.num_moe_experts is None or self.moe_token_dispatcher_type != "alltoall":
+                raise ValueError("Expert chunk sort fusion requires the MoE alltoall dispatcher.")
+            from megatron.core.transformer.moe.moe_utils import (
+                fused_sort_chunks_by_index,
+                fused_sort_chunks_by_index_with_probs,
+            )
+
+            if fused_sort_chunks_by_index is None or fused_sort_chunks_by_index_with_probs is None:
+                raise ValueError("Expert chunk sort fusion requires Transformer Engine >= 2.1.")
 
         if self.moe_permute_fusion:
             from megatron.core.transformer.moe.moe_utils import (

@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from megatron.core import config
+from megatron.core.transformer.moe.moe_utils import sort_chunks_by_idxs
 from megatron.core.utils import is_te_min_version
 from tests.unit_tests.test_utilities import Utils
 from tests.unit_tests.transformer.moe.test_token_dispatcher import (
@@ -16,6 +17,40 @@ def test_placeholder():
     """This is here because otherwise there's no other test in this module (all disabled)
     and pytest would fail."""
     pass
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.skipif(not is_te_min_version("2.1.0"), reason="Requires TE chunk sort")
+@pytest.mark.parametrize("sizes", [(0, 2, 0, 5), (0, 0, 0, 0), (17, 31, 7, 1)])
+@pytest.mark.parametrize("with_probs", [False, True])
+def test_chunk_sort_fusion_preserves_values_and_gradients(sizes, with_probs):
+    num_rows = sum(sizes)
+    hidden = torch.randn(num_rows, 320, device="cuda", dtype=torch.bfloat16)
+    probs = torch.randn(num_rows, device="cuda", dtype=torch.float32)
+    hidden_grad = torch.randn_like(hidden)
+    probs_grad = torch.randn_like(probs)
+    order = (3, 0, 2, 1)
+
+    def run(fused):
+        metadata_device = "cuda" if fused else "cpu"
+        inputs = hidden.detach().requires_grad_()
+        scores = probs.detach().requires_grad_()
+        output, reordered_scores = sort_chunks_by_idxs(
+            inputs,
+            torch.tensor(sizes, device=metadata_device),
+            torch.tensor(order, device=metadata_device),
+            probs=scores if with_probs else None,
+            fused=fused,
+        )
+        if with_probs:
+            grads = torch.autograd.grad(
+                (output, reordered_scores), (inputs, scores), (hidden_grad, probs_grad)
+            )
+            return (output, reordered_scores, *grads)
+        return (output, *torch.autograd.grad(output, inputs, hidden_grad))
+
+    for reference, result in zip(run(False), run(True)):
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
 
 
 class TestAlltoAllDispatcher:
