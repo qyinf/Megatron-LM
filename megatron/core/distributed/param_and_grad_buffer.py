@@ -348,15 +348,19 @@ class _ParamAndGradBucketGroup:
         # Inference packing may redirect plain parameters into serving buffers.
         # Copy only after all-gather: each optimizer rank updates just a shard.
         for bucket in self.buckets:
-            if bucket.param_data is None:
+            param_data = bucket.param_data
+            if param_data is None:
                 continue
+            # Re-read the base after every gather: offload or inference packing
+            # can replace storage between steps. Offsets are local to this bucket.
+            base_ptr = param_data.data_ptr()
+            byte_stride = param_data.stride(0) * param_data.element_size()
             for param in bucket.params:
                 if _param_uses_quantized_storage(param) or is_grouped_tensor(param):
                     continue
                 start, end = bucket.param_to_index[param]
-                gathered_param = bucket.param_data[start:end].view_as(param)
-                if param.data_ptr() != gathered_param.data_ptr():
-                    param.data.copy_(gathered_param)
+                if start != end and param.data_ptr() != base_ptr + start * byte_stride:
+                    param.data.copy_(param_data[start:end].view_as(param))
 
         if self.ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
             for bucket in self.buckets:

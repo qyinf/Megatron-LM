@@ -2080,38 +2080,45 @@ class ChainedOptimizer(MegatronOptimizer):
                 optimizer.model_chunks[0].start_param_sync(force_dispatch=True)
         return success
 
-    def _should_defer_mxfp8_param_sync(self) -> bool:
-        """Return whether MXFP8 param sync should be deferred until chained steps finish.
-
-        The deferred-sync path is only needed when MXFP8 grad/param buffer reuse is active
-        AND the DDP-level param gather is not overlapped (i.e. the race fixed by PR #4800
-        can occur). The OptimizerConfig.overlap_param_gather field is unreliable as a proxy
-        for the DDP-level setting -- the two configs can diverge -- so probe the underlying
-        DistOpts directly.
-        """
-        if not self.config.reuse_grad_buf_for_mxfp8_param_ag:
-            return False
-
+    def _should_defer_param_sync(self) -> bool:
+        """Gather once after all children have written their shards into shared DDP buckets."""
         from .distrib_optimizer import DistributedOptimizer
 
-        for optimizer in self.chained_optimizers:
-            if not isinstance(optimizer, DistributedOptimizer):
-                continue
-            if not optimizer.ddp_config.overlap_param_gather:
-                return True
-        return False
+        if self.config.reuse_grad_buf_for_mxfp8_param_ag:
+            # MXFP8 reuses its param buffer for gradients. Its existing deferred
+            # gather is required for correctness, independently of the BF16 fast path.
+            return any(
+                isinstance(opt, DistributedOptimizer) and not opt.ddp_config.overlap_param_gather
+                for opt in self.chained_optimizers
+            )
 
-    def _enable_deferred_mxfp8_param_sync(self) -> List[Tuple[Any, Any]]:
+        if (
+            not self.config.deduplicate_param_gather
+            or not self.config.bf16
+            or self.config.overlap_param_gather_with_optimizer_step
+            or len(self.chained_optimizers) < 2
+        ):
+            return False
+
+        # The ordinary dense and expert optimizers each walk *both* sets of
+        # buckets on these chunks. Use DDP's actual gather configuration.
+        return all(
+            type(opt) is DistributedOptimizer
+            and opt.model_chunks == self.model_chunks
+            and not opt.ddp_config.use_megatron_fsdp
+            and not opt.ddp_config.overlap_param_gather
+            and not opt.ddp_config.fp8_param_gather
+            and not opt.ddp_config.fp4_param_gather
+            for opt in self.chained_optimizers
+        )
+
+    def _enable_deferred_param_sync(self) -> List[Tuple[Any, Any]]:
         """Enable deferred DistOpt param sync and collect bucket groups to sync later."""
         from .distrib_optimizer import DistributedOptimizer
         from .layer_wise_optimizer import _bucket_is_managed_by_layer_wise_optimizer
 
-        # With MXFP8 grad-buffer reuse and non-overlap param gather, each DistOpt stages
-        # its own updated main-param shards into its param buffers during step. However,
-        # param sync is a DDP bucket-group operation that copies gathered values into model
-        # weights and zeros the shared MXFP8 param/grad buffers. For MoE, dense and expert
-        # DistOpts may share the same model chunk, so defer param sync until all chained
-        # optimizers have staged their params, then sync each DistOpt-managed bucket group once.
+        # Keep DDP's gather order and post-gather processing, including MXFP8
+        # copy-back. A shared bucket must see every child's final local shard.
         deferred_bucket_groups = []
         deferred_bucket_group_ids = set()
 
@@ -2140,13 +2147,13 @@ class ChainedOptimizer(MegatronOptimizer):
 
         return deferred_bucket_groups
 
-    def _disable_deferred_mxfp8_param_sync(self) -> None:
-        """Disable deferred DistOpt param sync."""
+    def _disable_deferred_param_sync(self) -> None:
+        """Restore normal DistOpt gathers, including after a failed step."""
         for optimizer in self.chained_optimizers:
             if hasattr(optimizer, '_defer_param_sync'):
                 optimizer._defer_param_sync = False
 
-    def _start_deferred_mxfp8_param_sync(
+    def _start_deferred_param_sync(
         self, deferred_bucket_groups: List[Tuple[Any, Any]]
     ) -> None:
         """Start param sync for deferred bucket groups."""
@@ -2158,24 +2165,24 @@ class ChainedOptimizer(MegatronOptimizer):
         if timers is not None:
             timers('params-all-gather').stop()
 
-    def _step_with_deferred_mxfp8_param_sync(self) -> bool:
-        """Step optimizers with MXFP8 param sync deferred until all steps finish."""
-        deferred_bucket_groups = self._enable_deferred_mxfp8_param_sync()
+    def _step_with_deferred_param_sync(self) -> bool:
+        """Step the children before publishing the shared DDP buffers."""
         try:
+            deferred_bucket_groups = self._enable_deferred_param_sync()
             success = self._step()
         finally:
-            self._disable_deferred_mxfp8_param_sync()
+            self._disable_deferred_param_sync()
 
         if success and deferred_bucket_groups:
-            self._start_deferred_mxfp8_param_sync(deferred_bucket_groups)
+            self._start_deferred_param_sync(deferred_bucket_groups)
 
         return success
 
     @torch.no_grad()
     def step_with_ready_grads(self) -> bool:
         """Step the optimizer with ready gradients, return successful."""
-        if self._should_defer_mxfp8_param_sync():
-            return self._step_with_deferred_mxfp8_param_sync()
+        if self._should_defer_param_sync():
+            return self._step_with_deferred_param_sync()
         return self._step()
 
     def grads_states_parallel_group_is_shared(self):

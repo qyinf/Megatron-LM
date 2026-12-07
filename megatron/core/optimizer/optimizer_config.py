@@ -382,6 +382,9 @@ class OptimizerConfig:
     use_distributed_optimizer: bool = False
     """Distribute optimizer state over data-parallel replicas."""
 
+    deduplicate_param_gather: bool = True
+    """Gather shared BF16 DDP buckets once after all synchronous DistOpt updates."""
+
     use_layer_wise_distributed_optimizer: bool = False
     """Use :class:`LayerWiseDistributedOptimizer` for emerging optimizers (e.g. Muon).
     When set via ``--use-distributed-optimizer`` with an emerging optimizer, the training
