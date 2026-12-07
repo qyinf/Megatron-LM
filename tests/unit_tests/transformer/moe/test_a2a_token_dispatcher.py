@@ -21,15 +21,27 @@ def test_placeholder():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 @pytest.mark.skipif(not is_te_min_version("2.1.0"), reason="Requires TE chunk sort")
-@pytest.mark.parametrize("sizes", [(0, 2, 0, 5), (0, 0, 0, 0), (17, 31, 7, 1)])
+@pytest.mark.parametrize(
+    "sizes,order",
+    [
+        ((0, 2, 0, 5), (3, 0, 2, 1)),
+        ((0, 0, 0, 0), (3, 0, 2, 1)),
+        ((17, 31, 7, 1), (3, 0, 2, 1)),
+        # Qwen with 512 experts, EP16 and ETP2: 32 source ranks by 32 local experts.
+        pytest.param(
+            tuple((i * 7) % 11 if i % 4 == 0 else 0 for i in range(1024)),
+            tuple(source * 32 + expert for expert in range(32) for source in range(32)),
+            id="512-expert-sparse-reorder",
+        ),
+    ],
+)
 @pytest.mark.parametrize("with_probs", [False, True])
-def test_chunk_sort_fusion_preserves_values_and_gradients(sizes, with_probs):
+def test_chunk_sort_fusion_preserves_values_and_gradients(sizes, order, with_probs):
     num_rows = sum(sizes)
     hidden = torch.randn(num_rows, 320, device="cuda", dtype=torch.bfloat16)
     probs = torch.randn(num_rows, device="cuda", dtype=torch.float32)
     hidden_grad = torch.randn_like(hidden)
     probs_grad = torch.randn_like(probs)
-    order = (3, 0, 2, 1)
 
     def run(fused):
         metadata_device = "cuda" if fused else "cpu"
