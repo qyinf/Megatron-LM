@@ -86,12 +86,13 @@ class VirtualExpertPlan:
 
 
 def plan_virtual_expert_routes(
-    top_indices: torch.Tensor, workspace, alignment: int = 1
+    top_indices: torch.Tensor, workspace, alignment: int = 1, *, variable_token_counts: bool = False
 ) -> VirtualExpertPlan:
     """Plan deterministic virtual-expert placement for one EP group and map this rank's routes.
 
-    ``top_indices`` are the router's ``[num_tokens, topk]`` expert ids; every rank must route the
-    same number of tokens. The histograms are the only cross-rank input and the planner kernel
+    ``top_indices`` are the router's ``[num_tokens, topk]`` expert ids. Variable token counts require
+    a transport with variable receive capacity. The histograms are the only cross-rank input and
+    the planner kernel
     exchanges them itself, so every rank computes the same placement.
     ``alignment`` rounds global expert counts once and balances blocks; only real routes are
     remapped. It is a per-call specialization, never a property of the shared workspace.
@@ -101,7 +102,12 @@ def plan_virtual_expert_routes(
     if not isinstance(alignment, int) or alignment < 1:
         raise ValueError("Virtual-expert alignment must be a positive integer.")
     return VirtualExpertPlan(
-        *launch_virtual_expert_planner(top_indices.contiguous(), workspace, alignment)
+        *launch_virtual_expert_planner(
+            top_indices.contiguous(),
+            workspace,
+            alignment,
+            variable_token_counts=variable_token_counts,
+        )
     )
 
 
@@ -607,6 +613,7 @@ class VirtualExpertLoadBalancer:
     storages: dict[_VirtualExpertConfig, _VirtualExpertStorage] = {}
     weight_streams: tuple[torch.cuda.Stream, torch.cuda.Stream] | None = None
     grad_stream: torch.cuda.Stream | None = None
+    _variable_token_counts = False
 
     def initialize_virtual_expert_load_balancer(
         self,
@@ -665,10 +672,7 @@ class VirtualExpertLoadBalancer:
         self._experts_ref = weakref.ref(experts)
 
     def _runtime_init(self, hidden_states: torch.Tensor) -> None:
-        """Check the previous pass unwound and the layer's token count is unchanged.
-
-        Size transport capacity and bind runtime parameters over the shared slots once.
-        """
+        """Check the previous pass and bind runtime parameters over the shared slots once."""
         if self._plan is not None:
             raise RuntimeError(
                 "Virtual-expert layer input wrapped while the previous pass is still in flight: "
@@ -676,7 +680,7 @@ class VirtualExpertLoadBalancer:
             )
         num_tokens = hidden_states.numel() // hidden_states.shape[-1]
         if self.virtual_experts is not None:
-            if num_tokens != self.num_tokens:
+            if not self._variable_token_counts and num_tokens != self.num_tokens:
                 raise ValueError(
                     "Virtual-expert layers require a fixed token count; "
                     f"expected {self.num_tokens}, got {num_tokens}."
@@ -684,7 +688,8 @@ class VirtualExpertLoadBalancer:
             return
 
         self.num_tokens = num_tokens
-        self.rank_capacity = self._compute_rank_capacity(num_tokens)
+        if not self._variable_token_counts:
+            self.rank_capacity = self._compute_rank_capacity(num_tokens)
 
         experts = self._experts_ref() if self._experts_ref is not None else None
         if experts is None:
@@ -840,7 +845,12 @@ class VirtualExpertLoadBalancer:
         """Overlap planning with independent shared-expert or paired-attention compute."""
         with self._on_side_stream(self.planner_stream, self.planner_done):
             top_indices.record_stream(self.planner_stream)
-            self._plan = plan_virtual_expert_routes(top_indices, self.planner, self._alignment)
+            self._plan = plan_virtual_expert_routes(
+                top_indices,
+                self.planner,
+                self._alignment,
+                variable_token_counts=self._variable_token_counts,
+            )
         self._plan.ready = self.planner_done
         self._start_weight_push(WeightDirection.FORWARD)
 

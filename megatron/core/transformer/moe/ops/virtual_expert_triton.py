@@ -147,6 +147,7 @@ def _plan_virtual_expert_routes_kernel(
     EP_SIZE: tl.constexpr,
     NUM_EXPERTS: tl.constexpr,
     ALIGNMENT: tl.constexpr = 1,
+    VARIABLE_TOKEN_COUNTS: tl.constexpr = False,
 ):
     """Plan histogram, placement, and stable route remapping in one 32-block launch.
 
@@ -255,18 +256,24 @@ def _plan_virtual_expert_routes_kernel(
         # ordinals remain real routes, with conceptual padding only at each expert's end.
         owned_totals = tl.cdiv(owned_totals, ALIGNMENT)
 
-        source_total = tl.sum(
-            tl.load(
-                counts_sym_mem + owned_ranks[:, None] * NUM_EXPERTS + experts[None, :],
-                mask=valid_owned_ranks[:, None] & valid_experts[None, :],
-                other=0,
-            ),
-            axis=1,
-        )
-        tl.device_assert(
-            (source_total == NUM_ROUTES) | ~valid_owned_ranks,
-            "virtual-expert planner: a rank's route count differs from tokens * topk",
-        )
+        if VARIABLE_TOKEN_COUNTS:
+            tl.device_assert(
+                tl.sum(histogram, 0) == NUM_ROUTES,
+                "virtual-expert planner: local route count differs from tokens * topk",
+            )
+        else:
+            source_total = tl.sum(
+                tl.load(
+                    counts_sym_mem + owned_ranks[:, None] * NUM_EXPERTS + experts[None, :],
+                    mask=valid_owned_ranks[:, None] & valid_experts[None, :],
+                    other=0,
+                ),
+                axis=1,
+            )
+            tl.device_assert(
+                (source_total == NUM_ROUTES) | ~valid_owned_ranks,
+                "virtual-expert planner: a rank's route count differs from tokens * topk",
+            )
         tl.store(
             balance + owned_ranks,
             tl.sum(
@@ -291,7 +298,7 @@ def _plan_virtual_expert_routes_kernel(
                 # virtual-expert slots. Moving only min(excess, deficit) could draw from several
                 # senders and overflow those slots.
                 loads = tl.load(balance + ranks, mask=valid_ranks, other=0)
-                if ALIGNMENT == 1:
+                if ALIGNMENT == 1 and not VARIABLE_TOKEN_COUNTS:
                     targets = NUM_ROUTES
                 else:
                     total_blocks = tl.sum(loads, 0)
@@ -499,7 +506,7 @@ class VirtualExpertPlannerWorkspace:
 
 
 def launch_virtual_expert_planner(
-    top_indices: torch.Tensor, workspace, alignment: int = 1
+    top_indices: torch.Tensor, workspace, alignment: int = 1, *, variable_token_counts: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Plan one layer's routes in a fused 32-block cooperative launch.
 
@@ -520,6 +527,7 @@ def launch_virtual_expert_planner(
         num_tokens,
         router_topk,
         alignment,
+        variable_token_counts,
         top_indices.dtype,
         top_indices.data_ptr() % 16,
     )
@@ -544,6 +552,7 @@ def launch_virtual_expert_planner(
         EP_SIZE=ep_size,
         NUM_EXPERTS=num_experts,
         ALIGNMENT=alignment,
+        VARIABLE_TOKEN_COUNTS=variable_token_counts,
         launch_cooperative_grid=True,
         num_warps=4,
     )

@@ -480,10 +480,10 @@ class TEGroupedMLP(MegatronModule):
             align_size = (
                 get_align_size_for_quantization(self.config) if self._use_grouped_tensor else None
             )
-            self.quantization_padding = Fp8Padding(self.num_local_experts, align_size=align_size)
-            self.quantization_unpadding = Fp8Unpadding(
-                self.num_local_experts, align_size=align_size
-            )
+            # MoonEP adds runtime GEMM slots without adding owned parameters.
+            num_gemms = getattr(self.linear_fc1, "num_gemms", self.num_local_experts)
+            self.quantization_padding = Fp8Padding(num_gemms, align_size=align_size)
+            self.quantization_unpadding = Fp8Unpadding(num_gemms, align_size=align_size)
 
     def bind_virtual_experts(self, load_balancer) -> None:
         """Bind native and virtual runtime weights after main gradients are initialized."""

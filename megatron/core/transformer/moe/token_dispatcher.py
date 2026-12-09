@@ -1344,8 +1344,8 @@ class _HybridEPManager(_DispatchManager):
         return self.tokens_per_expert
 
 
-class _VirtualExpertHybridEPManager(VirtualExpertLoadBalancer, _HybridEPManager):
-    """Glue virtual-expert load balancing onto the HybridEP transport."""
+class _VirtualExpertManager(VirtualExpertLoadBalancer):
+    """Initialize virtual expert slots before constructing the transport."""
 
     def __init__(self, group, num_local_experts: int, num_experts: int, config, router_topk=None):
         router_topk = router_topk if router_topk is not None else config.moe_router_topk
@@ -1356,7 +1356,7 @@ class _VirtualExpertHybridEPManager(VirtualExpertLoadBalancer, _HybridEPManager)
             num_experts=num_experts,
             config=config,
         )
-        # HybridEP transports to the runtime experts: the natives plus the virtual-expert slots.
+        # Runtime slots are the native experts followed by the virtual experts.
         super().__init__(
             group=group,
             num_local_experts=self.num_runtime_experts,
@@ -1364,9 +1364,6 @@ class _VirtualExpertHybridEPManager(VirtualExpertLoadBalancer, _HybridEPManager)
             config=config,
             router_topk=router_topk,
         )
-        assert (
-            self.dense_routing_supported
-        ), "Virtual experts require HybridEP's dense top-k routing API for runtime experts."
 
     def setup_metadata(
         self,
@@ -1384,13 +1381,21 @@ class _VirtualExpertHybridEPManager(VirtualExpertLoadBalancer, _HybridEPManager)
         ):
             raise ValueError("MoonEP requires expert IDs and probabilities shaped [tokens, topk].")
         top_indices = routing_map.long()
-        # ``token_probs`` holds the router's probabilities until dispatch, where the dispatcher's
-        # preprocessing returns them; HybridEP's ``setup_metadata`` then replaces them with the
-        # dense runtime probabilities it transports (a CUDA-graph attribute, so one field).
+        # Keep the compact router weights in route order until the transport runs.
         if padding_mask is not None:
             probs = probs.masked_fill(padding_mask.transpose(0, 1).reshape(-1, 1), 0)
         self.token_probs = probs
         self.plan_dispatch(top_indices)
+
+
+class _VirtualExpertHybridEPManager(_VirtualExpertManager, _HybridEPManager):
+    """Glue virtual-expert load balancing onto the HybridEP transport."""
+
+    def __init__(self, group, num_local_experts: int, num_experts: int, config, router_topk=None):
+        super().__init__(group, num_local_experts, num_experts, config, router_topk)
+        assert (
+            self.dense_routing_supported
+        ), "Virtual experts require HybridEP's dense top-k routing API for runtime experts."
 
     def dispatch(
         self,
@@ -1404,7 +1409,7 @@ class _VirtualExpertHybridEPManager(VirtualExpertLoadBalancer, _HybridEPManager)
         runtime_probs = self.token_probs.new_zeros(
             (runtime_experts.shape[0], self.num_experts)
         ).scatter(1, runtime_experts.long(), self.token_probs)
-        super().setup_metadata(runtime_experts, runtime_probs)
+        _HybridEPManager.setup_metadata(self, runtime_experts, runtime_probs)
 
         return super().dispatch(
             hidden_states,
@@ -1691,6 +1696,23 @@ class _DeepepManager(_DispatchManager):
             pad_offsets=self.pad_offsets,
         )
         return hidden_states
+
+
+class _VirtualExpertDeepEPManager(_VirtualExpertManager, _DeepepManager):
+    """Run DeepEP on MoonEP runtime expert IDs without materializing dense scores."""
+
+    _variable_token_counts = True
+
+    def dispatch(self, hidden_states, async_finish=True, allocate_on_comm_stream=True):
+        hidden_states, runtime_experts = self.prepare_virtual_expert_dispatch(hidden_states)
+        self.token_indices = runtime_experts.to(dtype=torch.int64)
+        return super().dispatch(hidden_states, async_finish, allocate_on_comm_stream)
+
+    def combine(self, hidden_states, async_finish=True, allocate_on_comm_stream=True):
+        hidden_states = self.prepare_virtual_expert_combine(hidden_states)
+        result = super().combine(hidden_states, async_finish, allocate_on_comm_stream)
+        self.token_indices = self.token_probs = None
+        return result
 
 
 class _DeepepV2Manager(_DeepepManager):
@@ -2251,7 +2273,12 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
         self.local_expert_indices = local_expert_indices
         if self.config.moe_flex_dispatcher_backend == "deepep":
             assert self.tp_size * self.ep_size > 1, "DeepEP dispatcher requires TPxEP > 1"
-            self._comm_manager = _DeepepManager(
+            manager_cls = (
+                _VirtualExpertDeepEPManager
+                if self.config.moe_virtual_expert_load_balance
+                else _DeepepManager
+            )
+            self._comm_manager = manager_cls(
                 group=self.tp_ep_group,
                 num_local_experts=self.num_local_experts,
                 router_topk=self.tp_size * self.config.moe_router_topk,

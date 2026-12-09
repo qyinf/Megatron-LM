@@ -3160,10 +3160,21 @@ class TransformerConfig(ModelParallelConfig):
                 if not condition:
                     raise ValueError(f"Virtual-expert load balancing requires {message}.")
 
+            require(
+                self.moe_flex_dispatcher_backend in ("hybridep", "deepep"),
+                "moe_flex_dispatcher_backend='hybridep' or 'deepep'",
+            )
+            if self.moe_flex_dispatcher_backend == "hybridep":
+                require(
+                    self.moe_hybridep_routing_map_mode == "indices",
+                    "moe_hybridep_routing_map_mode='indices'",
+                )
+            else:
+                require(self.fp8 is None, "BF16 for DeepEP")
+                require(self.cuda_graph_impl == "none", "eager execution for DeepEP")
+
             required_values = {
                 "moe_token_dispatcher_type": "flex",
-                "moe_flex_dispatcher_backend": "hybridep",
-                "moe_hybridep_routing_map_mode": "indices",
                 "bf16": True,
                 "params_dtype": torch.bfloat16,
                 "fp4": None,
@@ -3200,6 +3211,9 @@ class TransformerConfig(ModelParallelConfig):
                 self.num_moe_experts % self.expert_model_parallel_size == 0,
                 "num_moe_experts divisible by expert_model_parallel_size",
             )
+            if self.moe_flex_dispatcher_backend == "deepep":
+                runtime_slots = 2 * self.num_moe_experts // self.expert_model_parallel_size
+                require(runtime_slots <= 128, "at most 128 runtime experts per rank for DeepEP v1")
             require(
                 1 <= self.moe_router_topk <= min(32, self.num_moe_experts),
                 "1<=moe_router_topk<=min(32, num_moe_experts)",
