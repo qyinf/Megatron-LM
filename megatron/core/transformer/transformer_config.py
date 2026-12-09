@@ -3027,6 +3027,13 @@ class TransformerConfig(ModelParallelConfig):
         if self.moe_hybridep_routing_map_mode not in ("indices", "bool"):
             raise ValueError("moe_hybridep_routing_map_mode must be one of 'indices' or 'bool'.")
         if (
+            self.moe_token_dispatcher_type == "flex"
+            and self.moe_flex_dispatcher_backend == "hybridep"
+            and self.moe_permute_fusion_into_hybridep
+            and self.moe_hybridep_num_sms == 32
+        ):
+            raise ValueError("HybridEP fused permutation with 32 SMs can deadlock; use 24 or 16.")
+        if (
             self.moe_hybridep_routing_map_mode == "indices"
             and self.moe_pad_expert_input_to_capacity
             and self.moe_token_dispatcher_type == "flex"

@@ -1064,7 +1064,9 @@ class HybridStack(MegatronModule):
 
         mhc_multistream = None
         if self.config.enable_mhc_connections and self.post_process and not self.is_mtp_layer:
-            if (self.config.mtp_num_layers or 0) > 0:
+            if (self.config.mtp_num_layers or 0) > 0 or getattr(
+                self, "return_pre_collapse_residual", False
+            ):
                 mhc_multistream = hidden_states
             if self._gated_residual_exit():
                 hidden_states = self.hc_exit_contract(hidden_states)
