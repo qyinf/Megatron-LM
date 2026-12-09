@@ -2,6 +2,7 @@
 
 """Gradient clipping."""
 
+from collections import defaultdict
 from typing import List, Optional, Union
 
 import torch
@@ -114,15 +115,15 @@ def get_grad_norm_fp32(
             pass
         elif norm_type == 2.0:
             dummy_overflow_buf = torch.zeros(1, dtype=torch.int, device='cuda')
-            # Use apex's multi-tensor applier for efficiency reasons.
-            # Multi-tensor applier takes a function and a list of list
-            # and performs the operation on that list all in one kernel.
-            grad_norm, _ = multi_tensor_applier(
-                l2_norm_impl, dummy_overflow_buf, [grads_for_norm], False  # no per-parameter norm
-            )
-            # Since we will be summing across data parallel groups,
-            # we need the pow(norm-type).
-            total_norm = grad_norm**norm_type
+            # The fused kernel uses the first tensor's dtype for the entire list.
+            grads_by_dtype = defaultdict(list)
+            for grad in grads_for_norm:
+                grads_by_dtype[grad.dtype].append(grad)
+            for grads in grads_by_dtype.values():
+                grad_norm, _ = multi_tensor_applier(
+                    l2_norm_impl, dummy_overflow_buf, [grads], False
+                )
+                total_norm += grad_norm.square()
         else:
             for grad in grads_for_norm:
                 grad_norm = torch.norm(grad, norm_type)
@@ -165,19 +166,15 @@ def clip_grad_by_total_norm_fp32(
             Defaults to False.
     """
     # Grads.
-    params = []
-    grads = []
+    grads_by_dtype = defaultdict(list)
     for param in parameters:
         if use_decoupled_grad:
-            if hasattr(param, "decoupled_grad") and param.decoupled_grad is not None:
-                assert param.decoupled_grad.dtype in [torch.float32, torch.bfloat16]
-                params.append(param)
-                grads.append(to_local_if_dtensor(param.decoupled_grad).detach())
+            grad = getattr(param, "decoupled_grad", None)
         else:
-            if param.grad is not None:
-                assert param.grad.dtype in [torch.float32, torch.bfloat16]
-                params.append(param)
-                grads.append(to_local_if_dtensor(param.grad).detach())
+            grad = param.grad
+        if grad is not None:
+            assert grad.dtype in [torch.float32, torch.bfloat16]
+            grads_by_dtype[grad.dtype].append(to_local_if_dtensor(grad).detach())
 
     # Scale.
     clip_coeff = max_norm / (total_norm + 1.0e-6)
@@ -187,13 +184,15 @@ def clip_grad_by_total_norm_fp32(
         assert (
             multi_tensor_scale_tensor_impl is not None
         ), "clip_coeff is tensor type. But multi_tensor_scale_tensor not available."
-        multi_tensor_applier(
-            multi_tensor_scale_tensor_impl, dummy_overflow_buf, [grads, grads], clip_coeff
-        )
+        for grads in grads_by_dtype.values():
+            multi_tensor_applier(
+                multi_tensor_scale_tensor_impl, dummy_overflow_buf, [grads, grads], clip_coeff
+            )
     elif clip_coeff < 1.0:
-        multi_tensor_applier(
-            multi_tensor_scale_impl, dummy_overflow_buf, [grads, grads], clip_coeff
-        )
+        for grads in grads_by_dtype.values():
+            multi_tensor_applier(
+                multi_tensor_scale_impl, dummy_overflow_buf, [grads, grads], clip_coeff
+            )
 
 
 def _gtp_pad_zero_count(param: torch.Tensor, grad: torch.Tensor) -> int:

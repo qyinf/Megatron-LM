@@ -1,9 +1,15 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import pytest
 import torch
 
 from megatron.core import parallel_state
-from megatron.core.optimizer.clip_grads import count_zeros_fp32
+from megatron.core.optimizer.clip_grads import (
+    clip_grad_by_total_norm_fp32,
+    count_zeros_fp32,
+    get_grad_norm_fp32,
+    multi_tensor_scale_tensor_impl,
+)
 from megatron.core.optimizer.optimizer_config import OptimizerConfig
 from tests.unit_tests.test_utilities import Utils
 
@@ -12,6 +18,33 @@ def test_grad_norm_skip_threshold_config():
     """Test that grad_norm_skip_threshold config has correct default."""
     config = OptimizerConfig()
     assert config.grad_norm_skip_threshold == float('inf')
+
+
+@pytest.mark.parametrize("fp32_first", [False, True])
+def test_mixed_gradient_dtypes_are_normalized_and_clipped(fp32_first):
+    Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=1)
+    try:
+        fp32 = torch.tensor([1.25, -1.75, 2.25, -2.75], device="cuda")
+        bf16 = torch.tensor([-3.0, 4.0, -5.0, 6.0], dtype=torch.bfloat16, device="cuda")
+        gradients = [fp32, bf16] if fp32_first else [bf16, fp32]
+        reference_norm = torch.linalg.vector_norm(torch.cat([grad.float() for grad in gradients]))
+        group = parallel_state.get_model_parallel_group()
+        norm = get_grad_norm_fp32(gradients, grad_stats_parallel_group=group)
+        torch.testing.assert_close(float(norm), float(reference_norm))
+
+        parameters = [torch.nn.Parameter(torch.empty_like(grad)) for grad in gradients]
+        norms = [float(norm)]
+        if multi_tensor_scale_tensor_impl is not None:
+            norms.append(torch.as_tensor(norm, device="cuda"))
+        for total_norm in norms:
+            for param, grad in zip(parameters, gradients):
+                param.decoupled_grad = grad.clone()
+            clip_grad_by_total_norm_fp32(parameters, 1.0, total_norm, use_decoupled_grad=True)
+            for param, grad in zip(parameters, gradients):
+                expected = (grad.float() / (reference_norm + 1.0e-6)).to(grad.dtype)
+                torch.testing.assert_close(param.decoupled_grad, expected)
+    finally:
+        Utils.destroy_model_parallel()
 
 
 class TestCountZerosFp32GtpPadding:
