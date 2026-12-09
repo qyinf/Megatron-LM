@@ -280,6 +280,7 @@ def export_dspark_checkpoint(drafter: DSparkDrafter, destination: Path, target_l
         "architectures": ["Qwen3DSparkForCausalLM"],
         "model_type": "qwen_3_dspark",
         "draft_vocab_size": cfg.vocab_size,
+        "draft_block_width": cfg.width,
         "mask_token_id": cfg.mask_token_id,
         "markov_rank": cfg.markov_rank,
         "sample_from_anchor": True,
