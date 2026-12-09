@@ -180,6 +180,7 @@ def dspark_replay_loss(
     accept_labels: Tensor | None = None,
     *,
     block_ends: Tensor | None = None,
+    packed_target_offsets: Tensor | None = None,
     ce_weight: float = 0.0,
     confidence_weight: float = 1.0,
     position_decay: float = 1.0,
@@ -203,7 +204,18 @@ def dspark_replay_loss(
     previous = token_ids[owners[:, None], capped]
     labels = token_ids[owners[:, None], next_token]
     draft_logits, confidence = drafter.token_scores(hidden, previous)
-    teacher_logprob = target_logits.detach()[owners[:, None], capped].float().log_softmax(dim=-1)
+    target_logits = target_logits.detach()
+    if packed_target_offsets is None:
+        teacher_rows = target_logits[owners[:, None], capped]
+    else:
+        # Invalid block-tail slots are masked in the loss. Still keep every
+        # gathered row within its own sequence, including the packed batch's tail.
+        last_token = lengths.index_select(0, owners)[:, None] - 1
+        packed_rows = packed_target_offsets.index_select(0, owners)[:, None] + capped.minimum(
+            last_token
+        )
+        teacher_rows = target_logits[packed_rows]
+    teacher_logprob = teacher_rows.float().log_softmax(dim=-1)
     teacher = teacher_logprob.exp()
     draft_logprob = draft_logits.float().log_softmax(dim=-1)
     overlap = torch.minimum(teacher, draft_logprob.exp()).sum(dim=-1).clamp(0, 1)
@@ -269,6 +281,40 @@ def dspark_optimizer_step(
     norm = torch.nn.utils.clip_grad_norm_(drafter.parameters(), grad_clip, error_if_nonfinite=True)
     optimizer.step()
     return loss, norm
+
+
+def load_dspark_checkpoint(directory: Path, target_layer: int) -> DSparkDrafter:
+    """Load an independent Qwen3 DSpARK checkpoint for the selected teacher layer."""
+    from safetensors.torch import load_file
+
+    directory = Path(directory)
+    config = json.loads((directory / "config.json").read_text())
+    if (
+        config.get("model_type") != "qwen_3_dspark"
+        or config.get("aux_hidden_state_layer_ids") != [target_layer]
+        or config.get("sample_from_anchor") is not True
+    ):
+        raise ValueError("DSpARK checkpoint configuration does not match the teacher layer.")
+    backbone = config["transformer_layer_config"]
+    drafter = DSparkDrafter(
+        DSparkConfig(
+            vocab_size=config["draft_vocab_size"],
+            hidden_size=backbone["hidden_size"],
+            target_hidden_size=config["target_hidden_size"],
+            intermediate_size=backbone["intermediate_size"],
+            num_layers=backbone["num_hidden_layers"],
+            num_heads=backbone["num_attention_heads"],
+            num_kv_heads=backbone["num_key_value_heads"],
+            head_dim=backbone["head_dim"],
+            markov_rank=config["markov_rank"],
+            width=config["draft_block_width"],
+            mask_token_id=config["mask_token_id"],
+            rope_theta=backbone["rope_theta"],
+            rms_eps=backbone["rms_norm_eps"],
+        )
+    )
+    drafter.load_state_dict(load_file(directory / "model.safetensors"), strict=True)
+    return drafter
 
 
 def export_dspark_checkpoint(drafter: DSparkDrafter, destination: Path, target_layer: int):
