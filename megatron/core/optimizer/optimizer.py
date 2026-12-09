@@ -2360,6 +2360,8 @@ class ChainedOptimizer(MegatronOptimizer):
             if any(param_group.get('is_dsa_indexer', False) for param_group in self.param_groups):
                 self._last_dsa_split_grad_norms = self.get_dsa_split_grad_norms()
             grad_norm = self.get_grad_norm()
+        if not math.isfinite(grad_norm):
+            return False, grad_norm, None
         should_skip_update = False
 
         should_clip = any(
@@ -2369,6 +2371,8 @@ class ChainedOptimizer(MegatronOptimizer):
         )
         if should_clip:
             self._compute_grad_norms_by_group()
+            if any(not math.isfinite(norm) for norm in self.grad_norms_by_group.values()):
+                return False, float('nan'), None
 
         # Clip gradients.
         for optimizer in self.chained_optimizers:

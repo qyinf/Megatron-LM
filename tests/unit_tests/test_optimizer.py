@@ -1,6 +1,7 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import io
+import math
 import os
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -741,8 +742,9 @@ def test_chained_optimizer_get_parameters():
     assert result == opt1.params + opt2.params + opt3.params
 
 
-def test_chained_optimizer_reports_unsuccessful_when_grad_norm_skipped():
-    """Test ChainedOptimizer reports skipped large-gradient updates as unsuccessful."""
+@pytest.mark.parametrize("reported_norm", [2.0, float('inf'), float('nan')])
+def test_chained_optimizer_reports_unsuccessful_when_grad_norm_skipped(reported_norm):
+    """Test ChainedOptimizer leaves parameters alone when it rejects a gradient norm."""
     from megatron.core import parallel_state
 
     class MockOptimizer:
@@ -759,7 +761,7 @@ def test_chained_optimizer_reports_unsuccessful_when_grad_norm_skipped():
             return False
 
         def get_grad_norm(self):
-            return 2.0
+            return reported_norm
 
         def get_parameters(self):
             return [self.param]
@@ -788,7 +790,10 @@ def test_chained_optimizer_reports_unsuccessful_when_grad_norm_skipped():
         update_successful, grad_norm, num_zeros_in_grad = chained_optimizer.step()
 
         assert update_successful is False
-        assert grad_norm == 2.0
+        if math.isnan(reported_norm):
+            assert math.isnan(grad_norm)
+        else:
+            assert grad_norm == reported_norm
         assert num_zeros_in_grad is None
         assert optimizer.step_called is False
         torch.testing.assert_close(param.grad, torch.ones_like(param.grad))
