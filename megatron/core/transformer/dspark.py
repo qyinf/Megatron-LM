@@ -215,7 +215,8 @@ def dspark_replay_loss(
     denominator = weights.sum().clamp_min(1)
     kl = (teacher * (teacher_logprob - draft_logprob)).sum(dim=-1)
     ce = -draft_logprob.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
-    distill = ((kl + ce_weight * ce) * weights).sum() / denominator
+    distill = (kl * weights).sum() / denominator
+    hard_token_loss = (ce * weights).sum() / denominator
     confidence_loss = (
         F.binary_cross_entropy_with_logits(confidence.float(), confidence_labels, reduction="none")
         * weights
@@ -226,7 +227,7 @@ def dspark_replay_loss(
     full_width = in_sequence.all(-1)
     greedy_prefix = (correct.cumprod(-1).sum(-1) * full_width).sum()
     return DSparkLoss(
-        distill + confidence_weight * confidence_loss,
+        distill + ce_weight * hard_token_loss + confidence_weight * confidence_loss,
         distill.detach(),
         confidence_loss.detach(),
         correct.sum(),
