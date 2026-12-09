@@ -1,5 +1,6 @@
 """Compare regular and MoonEP DeepEP dispatch with uneven token counts."""
 
+from argparse import ArgumentParser
 from datetime import timedelta
 from os import environ
 
@@ -17,11 +18,11 @@ from megatron.core.transformer.spec_utils import get_submodules
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 
-def train(virtual, inputs, tracking):
+def train(virtual, inputs, tracking, num_experts):
     size = dist.get_world_size()
     spec = get_submodules(
         get_gpt_layer_with_transformer_engine_spec(
-            num_experts=size * 2, moe_grouped_gemm=True
+            num_experts=num_experts, moe_grouped_gemm=True
         ).submodules.mlp
     )
     conf = TransformerConfig(
@@ -30,7 +31,7 @@ def train(virtual, inputs, tracking):
         num_attention_heads=4,
         ffn_hidden_size=256,
         moe_ffn_hidden_size=256,
-        num_moe_experts=size * 2,
+        num_moe_experts=num_experts,
         expert_model_parallel_size=size,
         moe_router_topk=2,
         moe_token_dispatcher_type="flex",
@@ -55,7 +56,7 @@ def train(virtual, inputs, tracking):
         p.grad_added_to_main_grad = False
     with torch.no_grad():
         layer.router.weight.zero_()
-        layer.router.weight[:, 0].copy_(torch.linspace(1, -1, size * 2, device="cuda"))
+        layer.router.weight[:, 0].copy_(torch.linspace(1, -1, num_experts, device="cuda"))
     if virtual:
         manager = layer.token_dispatcher._comm_manager
         original = manager.dispatch
@@ -82,11 +83,17 @@ def train(virtual, inputs, tracking):
 
 
 def main():
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--experts", type=int, help="Total physical experts across ranks.")
+    args = parser.parse_args()
     torch.cuda.set_device(int(environ["LOCAL_RANK"]))
     dist.init_process_group("nccl", timeout=timedelta(minutes=4))
     try:
         mpu.initialize_model_parallel(expert_model_parallel_size=dist.get_world_size())
         rank = dist.get_rank()
+        num_experts = args.experts if args.experts is not None else dist.get_world_size() * 2
+        if num_experts < 2 or num_experts % dist.get_world_size() != 0:
+            raise ValueError("The expert count must be at least two and divisible by the EP size.")
         rng = torch.Generator(device="cuda").manual_seed(90 + rank)
         inputs = [
             torch.randn((rows, 1, 128), device="cuda", dtype=torch.bfloat16, generator=rng)
@@ -99,7 +106,7 @@ def main():
         for virtual in (False, True):
             torch.manual_seed(17)
             model_parallel_cuda_manual_seed(17)
-            outputs, grads = train(virtual, inputs, route_counts)
+            outputs, grads = train(virtual, inputs, route_counts, num_experts)
             if not virtual:
                 output_ref, grad_ref = outputs, grads
             else:
