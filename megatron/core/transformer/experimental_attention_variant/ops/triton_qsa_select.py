@@ -98,7 +98,8 @@ _MAX_ID_CODE = (1 << ID_BITS) - 1
     configs=[
         triton.Config({'BM': bm, 'BN': bn, 'BK': bkk}, num_warps=w)
         for bm, bn in [(64, 64), (128, 64), (64, 128), (128, 128)]
-        for bkk in [8, 16, 32]
+        # Triton requires a contraction tile of at least 16 for this dot.
+        for bkk in [16, 32]
         for w in [4, 8]
     ],
     key=['NH', 'DI', 'HAS_LO'],
@@ -146,11 +147,16 @@ def _qsa_select_score_kernel(
         # DI-wide FMA dot spills its replicated operands).
         b_s = tl.zeros([BM, BN], dtype=tl.float32)
         for d0 in range(0, DI, BK):
+            live_k = d0 + o_k < DI
             b_q = tl.load(
-                q + (o_m[:, None] * NH + h) * DI + d0 + o_k[None, :], mask=m_m[:, None], other=0.0
+                q + (o_m[:, None] * NH + h) * DI + d0 + o_k[None, :],
+                mask=m_m[:, None] & live_k[None, :],
+                other=0.0,
             ).to(tl.float32)
             b_k = tl.load(
-                bk + o_n[None, :] * DI + d0 + o_k[:, None], mask=m_n[None, :], other=0.0
+                bk + o_n[None, :] * DI + d0 + o_k[:, None],
+                mask=m_n[None, :] & live_k[:, None],
+                other=0.0,
             ).to(tl.float32)
             b_s = tl.dot(b_q, b_k, b_s, input_precision="ieee")
         b_acc += tl.maximum(b_s, 0.0)
