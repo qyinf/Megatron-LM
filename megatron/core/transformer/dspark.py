@@ -166,6 +166,8 @@ class DSparkLoss:
     top1_correct: Tensor
     token_count: Tensor
     teacher_forced_extra_tokens: Tensor
+    greedy_prefix_tokens: Tensor
+    full_width_anchors: Tensor
 
 
 def dspark_replay_loss(
@@ -221,6 +223,8 @@ def dspark_replay_loss(
     correct = (draft_logits.argmax(-1) == teacher_logprob.argmax(-1)) & in_sequence
     # Conditional overlaps are measured along the committed path.
     extra = (overlap.detach() * in_sequence).cumprod(-1).sum()
+    full_width = in_sequence.all(-1)
+    greedy_prefix = (correct.cumprod(-1).sum(-1) * full_width).sum()
     return DSparkLoss(
         distill + confidence_weight * confidence_loss,
         distill.detach(),
@@ -228,6 +232,8 @@ def dspark_replay_loss(
         correct.sum(),
         in_sequence.sum(),
         extra / max(1, anchors.size(0)),
+        greedy_prefix,
+        full_width.sum(),
     )
 
 

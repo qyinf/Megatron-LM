@@ -34,6 +34,7 @@ def test_dspark_replay_isolates_blocks_and_target_gradients():
         model, tokens, states, logits, anchors, lengths, block_ends=ends
     )
     assert loss.token_count.item() == 4
+    assert loss.full_width_anchors.item() == 1
     loss.loss.backward()
     assert states.grad is None
     assert logits.grad is None
@@ -65,3 +66,5 @@ def test_dspark_can_fit_real_anchor_positions_with_fixed_teacher():
     final = dspark_replay_loss(model, tokens, states, logits, anchors, lengths, block_ends=ends)
     assert final.distill_loss < initial.distill_loss * 0.15
     assert final.top1_correct == final.token_count
+    assert final.greedy_prefix_tokens.item() == 6
+    assert final.full_width_anchors.item() == 2

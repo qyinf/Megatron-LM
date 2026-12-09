@@ -510,13 +510,16 @@ def _has_parameter(function: Callable, parameter: str) -> bool:
 try:
     from deep_ep import HybridEPBuffer
 
-    HAVE_HYBRIDEP = True
+    # Older wheels export None when loading hybrid_ep_cpp fails at runtime.
+    HAVE_HYBRIDEP = HybridEPBuffer is not None
     # HybridEP accepts dense [num_tokens, topk] expert ids (topk_idx) when its config carries a
     # topk field; older builds only take the bool [num_tokens, num_experts] routing map.
     try:
         import hybrid_ep_cpp
 
-        HAVE_HYBRIDEP_DENSE_ROUTING = hasattr(hybrid_ep_cpp.HybridEpConfigInstance(), "topk")
+        HAVE_HYBRIDEP_DENSE_ROUTING = HAVE_HYBRIDEP and hasattr(
+            hybrid_ep_cpp.HybridEpConfigInstance(), "topk"
+        )
     except (ImportError, AttributeError, TypeError, ValueError):
         HAVE_HYBRIDEP_DENSE_ROUTING = False
 except ImportError:
